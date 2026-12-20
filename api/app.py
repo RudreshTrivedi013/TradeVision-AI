@@ -34,7 +34,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.feature_store import FeatureStore
-from src.data_pipeline import DataPipeline
+from src.data_pipeline import DataPipeline, resolve_end_date
 
 # ---------------------------------------------------------------------------
 logging.basicConfig(
@@ -400,7 +400,7 @@ def get_anomalies(ticker: str):
         # Compute on the fly
         try:
             raw = PIPELINE.fetch(ticker, CONFIG["data"]["default_start_date"],
-                                 CONFIG["data"]["default_end_date"])
+                                 resolve_end_date(CONFIG["data"]["default_end_date"]))
             raw = PIPELINE.clean(raw, ticker)
             if raw is None:
                 raise HTTPException(status_code=422, detail="Insufficient data")

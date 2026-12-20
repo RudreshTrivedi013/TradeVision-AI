@@ -27,6 +27,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def resolve_end_date(value: str) -> str:
+    """Return today's ISO date string if value == 'today', else return value unchanged."""
+    if value == "today":
+        return date.today().isoformat()
+    return value
+
+
 # ===================================================================
 # DataPipeline Class
 # ===================================================================
@@ -393,7 +400,7 @@ def main():
     tickers = args.ticker if args.ticker else config["data"]["default_tickers"]
 
     start = config["data"]["default_start_date"]
-    end = config["data"]["default_end_date"]
+    end = resolve_end_date(config["data"]["default_end_date"])
 
     # Run pipeline
     pipeline = DataPipeline(config)
