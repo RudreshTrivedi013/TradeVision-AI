@@ -23,7 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.feature_store import FeatureStore
-from src.data_pipeline import DataPipeline
+from src.data_pipeline import DataPipeline, resolve_end_date
 
 
 # ===================================================================
@@ -284,7 +284,7 @@ def _compute_feature_data(ticker: str, config: dict, api_key: str):
     df_raw = pipeline.fetch(
         ticker,
         config["data"]["default_start_date"],
-        config["data"]["default_end_date"]
+        resolve_end_date(config["data"]["default_end_date"])
     )
     if df_raw is None or df_raw.empty:
         raise ValueError(f"No data returned for {ticker}.")
@@ -323,6 +323,52 @@ def get_feature_data(ticker: str, config: dict):
         else:
             st.error(f"Failed to process {ticker}: {err}")
         return None
+
+
+def compute_live_features(df_live: pd.DataFrame, ticker: str, config: dict):
+    """
+    Build model features directly from live OHLCV data using the SAME FeatureStore.
+    Keeps cached historical parquet untouched for reproducible training/backtesting.
+    """
+    if df_live is None or df_live.empty:
+        return None
+
+    required = ["Open", "High", "Low", "Close", "Volume"]
+    if not all(c in df_live.columns for c in required):
+        return None
+
+    try:
+        cols = required + (["Adj Close"] if "Adj Close" in df_live.columns else [])
+        df_proc = df_live[cols].copy()
+        df_proc.index = pd.to_datetime(df_proc.index).tz_localize(None)
+        df_proc = df_proc.sort_index(ascending=True)
+
+        for col in cols:
+            df_proc[col] = pd.to_numeric(df_proc[col], errors="coerce")
+
+        if "Adj Close" not in df_proc.columns:
+            df_proc["Adj Close"] = df_proc["Close"]
+
+        # Drop missing rows and apply same volume cap + preprocess logic as DataPipeline
+        df_proc = df_proc.dropna()
+        if len(df_proc) < 30:
+            return None
+
+        vol_cap_pct = config["data"]["volume_outlier_cap_percentile"]
+        cap = df_proc["Volume"].quantile(vol_cap_pct / 100)
+        df_proc["Volume"] = df_proc["Volume"].clip(upper=cap)
+
+        df_proc["log_return"] = np.log(df_proc["Close"] / df_proc["Close"].shift(1))
+        df_proc["volume_normalised"] = df_proc["Volume"] / df_proc["Volume"].rolling(window=20).mean()
+        df_proc = df_proc.dropna()
+
+        feature_store = FeatureStore(config)
+        df_feat = feature_store.engineer_features(df_proc, ticker)
+        return df_feat if df_feat is not None and not df_feat.empty else None
+    except Exception:
+        return None
+
+
 def compute_display_indicators(df: pd.DataFrame, config: dict):
     cfg = config["features"]
 
@@ -454,14 +500,16 @@ def _backtest_xgboost(_model, ticker: str, config: dict) -> float:
 
 
 
-def _predict_with_model(ticker: str, config: dict, model) -> tuple:
+def _predict_with_model(ticker: str, config: dict, model, df_feat=None) -> tuple:
     """
     Run a classifier on the latest feature row.
+    Uses df_feat when provided (live data); otherwise falls back to cached parquet.
     Returns (direction, confidence) where confidence is max(p_up, p_down).
     """
     try:
-        df_feat = get_feature_data(ticker, config)
         if df_feat is None:
+            df_feat = get_feature_data(ticker, config)
+        if df_feat is None or df_feat.empty:
             return None, None
         exclude = ["Open", "High", "Low", "Close", "Adj Close", "Volume",
                    "target_direction", "ticker", "log_return"]
@@ -485,10 +533,11 @@ _MODEL_DISPLAY = {
 }
 
 
-def final_prediction_card(ticker: str, config: dict, models: dict):
+def final_prediction_card(ticker: str, config: dict, models: dict, df_live_feat=None):
     """
     Hero card: dynamically picks the best-backtested classifier for this
-    specific ticker, then shows its next-day prediction and win-rate.
+    specific ticker (on the cached historical parquet), then runs next-day
+    prediction on live features when available (falls back to cached parquet).
     """
     classifier_models = {k: v for k, v in models.items() if k != "isolation_forest"}
     if not classifier_models:
@@ -505,9 +554,14 @@ def final_prediction_card(ticker: str, config: dict, models: dict):
         model = classifier_models.get("XGBoost")
         best_key = "XGBoost"
 
-    direction, conf = _predict_with_model(ticker, config, model)
+    using_live = df_live_feat is not None and not df_live_feat.empty
+    pred_df = df_live_feat if using_live else get_feature_data(ticker, config)
+    direction, conf = _predict_with_model(ticker, config, model, df_feat=pred_df)
     if direction is None:
         return
+
+    as_of_date = pred_df.index.max().strftime("%Y-%m-%d")
+    source_label = "live data" if using_live else "cached data"
 
     acc = all_acc.get(best_key)
     acc_str = f"{acc:.1f}%" if acc is not None else "N/A"
@@ -522,13 +576,13 @@ def final_prediction_card(ticker: str, config: dict, models: dict):
         '<div>'
         f'<div class="fp-label">Final Prediction &middot; {display_name}</div>'
         f'<div class="{dclass}">{icon} {direction}</div>'
-        f'<div class="fp-sub">{conf*100:.0f}% model confidence &middot; next-day direction</div>'
+        f'<div class="fp-sub">{conf*100:.0f}% model confidence &middot; next-day after {as_of_date} ({source_label})</div>'
         '</div>'
         '<div class="fp-divider"></div>'
         '<div>'
         '<div class="fp-label">Backtested Win-Rate</div>'
         f'<div class="fp-winrate">{acc_str}</div>'
-        '<div class="fp-sub">held-out last 20% of data</div>'
+        '<div class="fp-sub">held-out last 20% of cached data</div>'
         '</div>'
         '</div>'
     )
@@ -723,17 +777,22 @@ def fundamentals_panel(info):
 # ===================================================================
 # Anomaly Timeline
 # ===================================================================
-def anomaly_panel(ticker, config, models):
+def anomaly_panel(ticker, config, models, df_live_feat=None):
     if "isolation_forest" not in models:
         return
 
     st.markdown('<p class="section-header">🔍 Anomaly Detection</p>', unsafe_allow_html=True)
 
-    df = get_feature_data(ticker, config)
+    using_live = df_live_feat is not None and not df_live_feat.empty
+    df = df_live_feat.copy() if using_live else get_feature_data(ticker, config)
 
-    if df is None:
+    if df is None or df.empty:
         st.info(f"No feature data for {ticker}. Check the ticker symbol.")
         return
+
+    df = df.copy()
+    source_label = "live data" if using_live else "cached historical data"
+    st.caption(f"Data source: {source_label} (through {df.index.max().strftime('%Y-%m-%d')})")
 
     anomaly_features = ["volume_ratio", "price_change_pct"]
     anomaly_cols = [c for c in anomaly_features if c in df.columns]
@@ -943,8 +1002,12 @@ def main():
             df, info, news = fetch_live_data(ticker, period)
 
         has_live_data = df is not None and not df.empty
+        df_live_feat = None
 
         if has_live_data:
+            # Build live features from raw OHLCV BEFORE adding display indicator columns
+            df_live_feat = compute_live_features(df, ticker, config)
+
             # Top metrics row from live data
             latest_close = df["Close"].iloc[-1]
             prev_close = df["Close"].iloc[-2] if len(df) > 1 else latest_close
@@ -958,7 +1021,7 @@ def main():
             col4.metric("Volume", f"{df['Volume'].iloc[-1]:,.0f}")
 
             # Compute indicators & show price chart
-            df = compute_display_indicators(df, config)
+            df = compute_display_indicators(df.copy(), config)
             fig = plot_price_chart(df, ticker, show_indicators)
             st.plotly_chart(fig, use_container_width=True)
         else:
@@ -982,7 +1045,7 @@ def main():
 
         # ── Final Prediction Card (always visible, above tabs) ──────
         st.markdown("---")
-        final_prediction_card(ticker, config, models)
+        final_prediction_card(ticker, config, models, df_live_feat=df_live_feat)
 
         # Tabs — always show (work with pre-computed data)
         tab1, tab2, tab3, tab4, tab5 = st.tabs([
@@ -1000,7 +1063,7 @@ def main():
                 st.info("ℹ️ **Fundamentals unavailable.** Live financial data access is restricted in this deployment.")
 
         with tab3:
-            anomaly_panel(ticker, config, models)
+            anomaly_panel(ticker, config, models, df_live_feat=df_live_feat)
 
         with tab4:
             if news:
