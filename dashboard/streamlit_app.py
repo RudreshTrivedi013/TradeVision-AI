@@ -15,6 +15,8 @@ import streamlit as st
 import yaml
 import yfinance as yf
 from dotenv import load_dotenv
+import logging
+logger = logging.getLogger(__name__)
 
 load_dotenv(override=True)
 
@@ -214,6 +216,7 @@ def fetch_live_data(ticker: str, period: str):
         return None, None, None
         
     df = None
+    td_error = None
     info = {}
     news = []
     
@@ -240,8 +243,10 @@ def fetch_live_data(ticker: str, period: str):
                 td_df = td_df.sort_index(ascending=True)
                 col_map = {"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
                 df = td_df.rename(columns={k: v for k, v in col_map.items() if k in td_df.columns})
-        except Exception:
-            pass
+        except Exception as e:
+            logger.log(f"TwelveData live fetch failed for {ticker}: {type(e).__name__}: {e}")
+            td_error = f"{type(e).__name__}: {e}"
+            # pass
             
     # 2. Fetch Fundamentals & News via yfinance (and fallback for quotes if TD failed)
     try:
@@ -257,6 +262,8 @@ def fetch_live_data(ticker: str, period: str):
         # Expected to fail on cloud due to Yahoo scraping blocks
         pass
         
+    if isinstance(info, dict) and td_error:
+        info["_td_error"] = td_error
     return df, info, news
 
 
@@ -1019,7 +1026,7 @@ def main():
             col2.metric("High", f"${df['High'].iloc[-1]:.2f}")
             col3.metric("Low", f"${df['Low'].iloc[-1]:.2f}")
             col4.metric("Volume", f"{df['Volume'].iloc[-1]:,.0f}")
-
+            st.caption(f"Reason: {info.get('_td_error', 'unknown')}")
             # Compute indicators & show price chart
             df = compute_display_indicators(df.copy(), config)
             fig = plot_price_chart(df, ticker, show_indicators)
