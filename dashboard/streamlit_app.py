@@ -244,7 +244,7 @@ def fetch_live_data(ticker: str, period: str):
                 col_map = {"open": "Open", "high": "High", "low": "Low", "close": "Close", "volume": "Volume"}
                 df = td_df.rename(columns={k: v for k, v in col_map.items() if k in td_df.columns})
         except Exception as e:
-            logger.log(f"TwelveData live fetch failed for {ticker}: {type(e).__name__}: {e}")
+            logger.error(f"TwelveData live fetch failed for {ticker}: {type(e).__name__}: {e}")
             td_error = f"{type(e).__name__}: {e}"
             # pass
             
